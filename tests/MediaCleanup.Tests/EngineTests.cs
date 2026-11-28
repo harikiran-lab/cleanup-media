@@ -164,6 +164,37 @@ public sealed class EngineTests : IDisposable
     }
 
     [Fact]
+    public async Task Says_why_an_item_is_stuck_instead_of_waiting_silently()
+    {
+        var m = AddMapping(MediaKind.Movie, "downloads", "movies");
+        Touch(Path.Combine(m.SourcePath, "Pack", "Movie.2019.mkv"));
+        Touch(Path.Combine(m.SourcePath, "Pack", "Movie.2019.Extras.mkv.!qB"));
+        var seeding = Path.Combine(m.SourcePath, "Seeding.2020.mkv");
+        Touch(seeding);
+
+        using (new FileStream(seeding, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            await ScanUntilStableAsync();
+            Assert.DoesNotContain(_log.Lines, l => l.Contains("Still waiting"));
+
+            _now = _now.AddMinutes(31);
+            await _engine.ScanOnceAsync(_config, CancellationToken.None);
+            Assert.Contains(_log.Lines, l => l.StartsWith("Warning") && l.Contains("Still waiting on 'Pack'") && l.Contains("Movie.2019.Extras.mkv.!qB"));
+            Assert.Contains(_log.Lines, l => l.StartsWith("Warning") && l.Contains("Still waiting on 'Seeding.2020.mkv'") && l.Contains("open in another program"));
+
+            // Repeated at most hourly.
+            var count = _log.Lines.Count(l => l.Contains("Still waiting"));
+            _now = _now.AddMinutes(10);
+            await _engine.ScanOnceAsync(_config, CancellationToken.None);
+            Assert.Equal(count, _log.Lines.Count(l => l.Contains("Still waiting")));
+        }
+
+        // Once the blocker is gone the item is processed as usual.
+        File.Delete(Path.Combine(m.SourcePath, "Pack", "Movie.2019.Extras.mkv.!qB"));
+        Assert.Equal(2, await ScanUntilStableAsync());
+    }
+
+    [Fact]
     public async Task Inactive_sources_and_the_master_switch_are_respected()
     {
         var m = AddMapping(MediaKind.Movie, "downloads", "movies");

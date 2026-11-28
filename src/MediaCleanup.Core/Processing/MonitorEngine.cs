@@ -26,6 +26,10 @@ public sealed class MonitorEngine
 {
     private static readonly TimeSpan MaxBackoff = TimeSpan.FromHours(1);
     private static readonly TimeSpan RepeatWarningAfter = TimeSpan.FromMinutes(15);
+
+    /// <summary>How long an item may wait for a blocking reason before the log says why.</summary>
+    public static readonly TimeSpan StuckAfter = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan RepeatStuckWarningAfter = TimeSpan.FromHours(1);
     private static readonly string[] IgnoredFolderNames = { "$RECYCLE.BIN", "System Volume Information", "#recycle", "@eaDir", "lost+found" };
 
     private readonly ILogger _log;
@@ -35,7 +39,7 @@ public sealed class MonitorEngine
     private readonly StabilityTracker _tracker = new();
     private readonly Dictionary<string, (int Attempts, DateTime NextRetry)> _failures = new(PathUtil.Comparer);
     private readonly Dictionary<string, DateTime> _lastWarned = new();
-    private readonly HashSet<string> _announced = new(PathUtil.Comparer);
+    private readonly Dictionary<string, DateTime> _waitingSince = new(PathUtil.Comparer);
 
     public MonitorEngine(
         ILogger logger,
@@ -110,7 +114,8 @@ public sealed class MonitorEngine
         _ledger.Prune(mapping.SourcePath, liveKeys);
         foreach (var gone in _failures.Keys.Where(k => PathUtil.IsSameOrInside(k, mapping.SourcePath) && !liveKeys.Contains(k)).ToList())
             _failures.Remove(gone);
-        _announced.RemoveWhere(k => PathUtil.IsSameOrInside(k, mapping.SourcePath) && !liveKeys.Contains(k));
+        foreach (var gone in _waitingSince.Keys.Where(k => PathUtil.IsSameOrInside(k, mapping.SourcePath) && !liveKeys.Contains(k)).ToList())
+            _waitingSince.Remove(gone);
 
         var window = TimeSpan.FromSeconds(config.StableSeconds);
         var inPlace = mapping.DestinationPath.Length == 0;
@@ -135,16 +140,31 @@ public sealed class MonitorEngine
             if (!snapshot.HasMedia && !snapshot.HasIncompleteFile) continue;
             if (_failures.TryGetValue(item.Key, out var failure) && now < failure.NextRetry) continue;
 
-            if (_announced.Add(item.Key))
+            if (!_waitingSince.ContainsKey(item.Key))
+            {
+                _waitingSince[item.Key] = now;
                 _log.LogInformation("Found '{Name}' in {Source}; waiting until it has finished copying.", Path.GetFileName(item.Key), mapping.SourcePath);
+            }
 
             var stable = _tracker.IsStable(item.Key, snapshot.Signature, window, now);
-            if (!stable || !snapshot.HasMedia || snapshot.HasIncompleteFile || snapshot.HasEmptyMediaFile) continue;
+            if (!stable) continue;
 
-            var locked = FileReadiness.FirstLockedFile(snapshot.Files);
-            if (locked != null)
+            // Something other than copying is holding the item back. Say what, so it never waits in silence.
+            string? blocker = null;
+            if (snapshot.HasIncompleteFile)
+                blocker = $"it contains an unfinished download file ('{RelativeName(item, snapshot.Files.First(MediaTypes.IsIncomplete))}'). Delete that file if the download was abandoned";
+            else if (!snapshot.HasMedia)
+                blocker = "it contains no media file yet";
+            else if (snapshot.HasEmptyMediaFile)
+                blocker = $"'{RelativeName(item, snapshot.Files.First(f => MediaTypes.IsMedia(f) && new FileInfo(f).Length == 0))}' is empty (0 bytes)";
+            else if (FileReadiness.FirstLockedFile(snapshot.Files) is { } locked)
+                blocker = $"'{RelativeName(item, locked)}' is open in another program (for example a torrent client that is still seeding it)";
+
+            if (blocker != null)
             {
-                _log.LogDebug("'{File}' is still in use by another program; waiting.", locked);
+                if (now - _waitingSince[item.Key] >= StuckAfter)
+                    WarnThrottled("stuck:" + item.Key, RepeatStuckWarningAfter,
+                        "Still waiting on '{Name}' after {Minutes:0} minutes: {Reason}.", Path.GetFileName(item.Key), (now - _waitingSince[item.Key]).TotalMinutes, blocker);
                 continue;
             }
 
@@ -157,6 +177,7 @@ public sealed class MonitorEngine
 
                 processed++;
                 _failures.Remove(item.Key);
+                _waitingSince.Remove(item.Key);
                 _tracker.Forget(item.Key);
                 _log.LogInformation("Finished: {Final}", final);
 
@@ -248,10 +269,16 @@ public sealed class MonitorEngine
         return items;
     }
 
-    private void WarnThrottled(string key, string message, params object?[] args)
+    private static string RelativeName(SourceItem item, string file) =>
+        item.IsDirectory ? Path.GetRelativePath(item.Key, file) : Path.GetFileName(file);
+
+    private void WarnThrottled(string key, string message, params object?[] args) =>
+        WarnThrottled(key, RepeatWarningAfter, message, args);
+
+    private void WarnThrottled(string key, TimeSpan interval, string message, params object?[] args)
     {
         var now = _utcNow();
-        if (_lastWarned.TryGetValue(key, out var last) && now - last < RepeatWarningAfter) return;
+        if (_lastWarned.TryGetValue(key, out var last) && now - last < interval) return;
         _lastWarned[key] = now;
         _log.LogWarning(message, args);
     }
