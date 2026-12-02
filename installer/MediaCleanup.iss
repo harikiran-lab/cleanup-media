@@ -1,5 +1,5 @@
 ; Inno Setup script for Media Cleanup.
-; Build with:  ISCC.exe /DAppVersion=1.2.1 installer\MediaCleanup.iss
+; Build with:  ISCC.exe /DAppVersion=1.2.2 installer\MediaCleanup.iss
 ; It packages the "publish" folder produced by scripts\publish.ps1.
 
 #ifndef AppVersion
